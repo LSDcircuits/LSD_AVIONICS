@@ -187,51 +187,80 @@ class TelemetryParser:
         self.baro = None      # dict: baro, fused, v, aimu, dt, bmp_*, p, p0
 
     def feed(self, line):
-        """Returns a complete sample dict on block close, else None."""
-        m = BARO_RE.search(line)
-        if m:
-            self.baro = {
-                "baro": float(m.group("baro")),
-                "fused": float(m.group("fused")),
-                "v": float(m.group("v")),
-                "aimu": float(m.group("aimu")),
-                "dt": float(m.group("dt")),
-                "bmp_updates": int(m.group("bmp_upd")),
-                "bmp_stale": int(m.group("bmp_stale")),
-                "bmp_overwrite": int(m.group("bmp_ovr")),
-                "p_pa": float(m.group("p")),
-                "p0_pa": float(m.group("p0")),
-            }
+        """Returns a complete sample dict on block close, else None.
+        Dispatches on the first character — at high MCU print rates, running
+        four regexes per line is what used to flood the Pi's event loop."""
+        line = line.strip()
+        if not line:
             return None
-
-        m = LATLON_RE.search(line)
-        if m:
-            self.gps = {
-                "lat": float(m.group("lat")),
-                "lon": float(m.group("lon")),
-                "hmsl_m": float(m.group("hmsl")) / 1000.0,
-                "fix": int(m.group("fix")),
-                "sats": int(m.group("sats")),
-            }
-            return None
-
-        m = Q_RE.match(line)
-        if m:
-            self.q = tuple(float(v) for v in m.groups())
-            return None
-
-        m = A_RE.match(line)
-        if m:
-            self.a = tuple(float(v) for v in m.groups() if v is not None)
-            sample = {                       # A: closes the block -> commit
-                "time_pc": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-                "q": self.q, "a": self.a,
-                "gps": dict(self.gps) if self.gps else None,
-                "baro": dict(self.baro) if self.baro else None,
-            }
-            self.reset()
-            return sample
+        c = line[0]
+        if c in "Bb":
+            if self._try_baro(line):
+                return None
+        elif c in "Ll":
+            if self._try_gps(line):
+                return None
+        elif c == "Q":
+            if self._try_q(line):
+                return None
+        elif c == "A":
+            r = self._try_a(line)
+            if r is not False:
+                return r          # None (matched) or the committed sample
         return None
+
+    def _try_baro(self, line):
+        m = BARO_RE.search(line)
+        if not m:
+            return False
+        self.baro = {
+            "baro": float(m.group("baro")),
+            "fused": float(m.group("fused")),
+            "v": float(m.group("v")),
+            "aimu": float(m.group("aimu")),
+            "dt": float(m.group("dt")),
+            "bmp_updates": int(m.group("bmp_upd")),
+            "bmp_stale": int(m.group("bmp_stale")),
+            "bmp_overwrite": int(m.group("bmp_ovr")),
+            "p_pa": float(m.group("p")),
+            "p0_pa": float(m.group("p0")),
+        }
+        return True
+
+    def _try_gps(self, line):
+        m = LATLON_RE.search(line)
+        if not m:
+            return False
+        self.gps = {
+            "lat": float(m.group("lat")),
+            "lon": float(m.group("lon")),
+            "hmsl_m": float(m.group("hmsl")) / 1000.0,
+            "fix": int(m.group("fix")),
+            "sats": int(m.group("sats")),
+        }
+        return True
+
+    def _try_q(self, line):
+        m = Q_RE.match(line)
+        if not m:
+            return False
+        self.q = tuple(float(v) for v in m.groups())
+        return True
+
+    def _try_a(self, line):
+        """False = no match; None = matched, no commit; dict = sample.
+        State is NOT reset on commit: the display pump reads 'latest known'
+        values, which must persist between blocks (the sample is a copy)."""
+        m = A_RE.match(line)
+        if not m:
+            return False
+        self.a = tuple(float(v) for v in m.groups() if v is not None)
+        return {                               # A: closes the block -> commit
+            "time_pc": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+            "q": self.q, "a": self.a,
+            "gps": dict(self.gps) if self.gps else None,
+            "baro": dict(self.baro) if self.baro else None,
+        }
 
 
 # ===========================================================================
@@ -385,6 +414,14 @@ class AttitudeIndicator(QWidget):
         self._trim_roll = 0.0                    # display offsets (deg)
         self._trim_pitch = 0.0
 
+        # Pre-rendered layers (Pi performance): static faceplate, the whole
+        # sky/ground ball, and the ladder numbers are rasterised ONCE and
+        # just blitted+rotated per frame — no per-frame vector work.
+        self._static_pm = None
+        self._ball_pm = None
+        self._ball_B = 0.0
+        self._label_pms = {}
+
         self._was_stale = True                 # forces first repaint
         self._timer = QTimer(self)
         self._timer.setInterval(REPAINT_MS)
@@ -399,7 +436,6 @@ class AttitudeIndicator(QWidget):
             self._q_disp = q                     # snap to first fix
             self._have_data = True
         self._last_rx.start()
-        self.update()
 
     def add_trim(self, deg, axis="roll"):
         """Knob/encoder hook: nudge the selected trim axis (deg)."""
@@ -407,6 +443,7 @@ class AttitudeIndicator(QWidget):
             self._trim_roll = max(-30.0, min(30.0, self._trim_roll + deg))
         else:
             self._trim_pitch = max(-30.0, min(30.0, self._trim_pitch + deg))
+        self.update()
 
     def set_trim(self, axis, deg):
         """Absolute trim set (on-screen knob reports absolute positions)."""
@@ -415,6 +452,7 @@ class AttitudeIndicator(QWidget):
             self._trim_roll = deg
         else:
             self._trim_pitch = deg
+        self.update()
 
     def trim(self, axis):
         return self._trim_roll if axis == "roll" else self._trim_pitch
@@ -440,70 +478,25 @@ class AttitudeIndicator(QWidget):
         return (not self._have_data) or \
                (self._last_rx.isValid() and self._last_rx.elapsed() > ATT_TIMEOUT_S * 1000)
 
-    def paintEvent(self, _event):
-        p = QPainter(self)
+    # ---- pre-rendered layers (built once per resize) --------------------
+    def resizeEvent(self, event):
+        self._static_pm = None
+        self._ball_pm = None
+        self._label_pms = {}
+        super().resizeEvent(event)
+
+    def _build_static(self, w, h, cx, cy, R):
+        """Everything that never moves: background, bezel, bank scale,
+        zero-bank triangle."""
+        pm = QPixmap(w, h)
+        pm.fill(C_BG)
+        p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing, not RENDER_FAST)
-        p.fillRect(self.rect(), C_BG)
-
-        w, h = self.width(), self.height()
-        cx, cy = w / 2.0, h / 2.0
-        R = 0.40 * min(w, h)
-        ppd = R / 45.0                           # 45 deg pitch spans the radius
-        roll, pitch, _yaw = self.attitude_deg()
-
-        # --- faceplate / bezel ---
         p.setPen(Qt.NoPen)
         p.setBrush(C_BEZEL)
         p.drawEllipse(QPointF(cx, cy), R * 1.16, R * 1.16)
         p.setBrush(C_FACEPLATE)
         p.drawEllipse(QPointF(cx, cy), R * 1.02, R * 1.02)
-
-        # --- ball, clipped to the instrument circle ---
-        clip = QPainterPath()
-        clip.addEllipse(QPointF(cx, cy), R, R)
-        p.setClipPath(clip)
-
-        p.save()
-        # Same transform chain as the GL version, with a y-flip for Qt:
-        # translate(cx,cy) -> scale(1,-1) -> rotate(+roll) -> translate(0,-pitch*ppd)
-        p.translate(cx, cy)
-        p.scale(1.0, -1.0)
-        p.rotate(roll)
-        p.translate(0.0, -pitch * ppd)
-
-        B = R * 2.2
-        p.setBrush(C_SKY)
-        p.drawRect(QRectF(-B, 0.0, 2 * B, B))
-        p.setBrush(C_GROUND)
-        p.drawRect(QRectF(-B, -B, 2 * B, B))
-        p.setPen(QPen(C_WHITE, 3))
-        p.drawLine(QPointF(-B, 0.0), QPointF(B, 0.0))
-
-        p.setPen(QPen(C_WHITE, 2))
-        for deg in PITCH_LADDER_DEG:
-            half = R * (0.38 if deg % 20 == 0 else 0.28)
-            y = deg * ppd
-            p.drawLine(QPointF(-half, y), QPointF(half, y))
-        for deg in PITCH_STUB_DEG:
-            y = deg * ppd
-            p.drawLine(QPointF(-R * 0.13, y), QPointF(R * 0.13, y))
-        p.restore()
-
-        # --- pitch ladder numbers, upright but riding the ball transform ---
-        p.setClipping(True)
-        fs = max(9, int(min(w, h) * 0.028))
-        p.setFont(QFont("Monospace", fs))
-        p.setPen(C_WHITE)
-        for deg in PITCH_LADDER_DEG:
-            half = R * (0.38 if deg % 20 == 0 else 0.28)
-            for sgn in (-1.0, 1.0):
-                lx = (half + R * 0.10) * sgn
-                sx, sy = ball_to_screen(cx, cy, roll, pitch, ppd, lx, deg * ppd)
-                box = QRectF(sx - R * 0.09, sy - fs * 0.8, R * 0.18, fs * 1.6)
-                p.drawText(box, Qt.AlignCenter, str(abs(deg)))
-        p.setClipping(False)
-
-        # --- fixed bank scale on the bezel ---
         r_in, r_out = R * 0.97, R * 1.10
         p.setPen(QPen(C_SCALE, 2))
         for b in BANK_TICKS_DEG:
@@ -514,21 +507,112 @@ class AttitudeIndicator(QWidget):
             x1, y1 = bank_scale_pos(cx, cy, r1, b)
             x2, y2 = bank_scale_pos(cx, cy, r_out, b)
             p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-        # zero-bank triangle at 12 o'clock (fixed)
         xt, yt = bank_scale_pos(cx, cy, r_out + R * 0.02, 0.0)
         s = R * 0.045
-        p.setBrush(C_SCALE)
         p.setPen(Qt.NoPen)
+        p.setBrush(C_SCALE)
         p.drawPolygon(QPolygonF([QPointF(xt, yt - s),
                                  QPointF(xt - s * 0.8, yt),
                                  QPointF(xt + s * 0.8, yt)]))
+        p.end()
+        self._static_pm = pm
 
-        # --- roll pointer riding the ball (swings right for right roll) ---
+    def _build_ball(self, R, ppd):
+        """The whole sky/ground ball + horizon + pitch ladder, rasterised
+        once in ball-local coordinates (centre = horizon, up = -y)."""
+        B = R * 2.2
+        side = int(2 * B) + 2
+        pm = QPixmap(side, side)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing, not RENDER_FAST)
+        c = side / 2.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(C_SKY)
+        p.drawRect(QRectF(0, 0, side, c))
+        p.setBrush(C_GROUND)
+        p.drawRect(QRectF(0, c, side, c))
+        p.setPen(QPen(C_WHITE, 3))
+        p.drawLine(QPointF(0, c), QPointF(side, c))
+        p.setPen(QPen(C_WHITE, 2))
+        for deg in PITCH_LADDER_DEG:
+            half = R * (0.38 if deg % 20 == 0 else 0.28)
+            y = c - deg * ppd                    # +pitch is up (smaller y)
+            p.drawLine(QPointF(c - half, y), QPointF(c + half, y))
+        for deg in PITCH_STUB_DEG:
+            y = c - deg * ppd
+            p.drawLine(QPointF(c - R * 0.13, y), QPointF(c + R * 0.13, y))
+        p.end()
+        self._ball_pm = pm
+        self._ball_B = B
+
+    def _label_pm(self, text, fs):
+        key = (text, fs)
+        pm = self._label_pms.get(key)
+        if pm is None:
+            f = QFont("Monospace", fs)
+            rect = QFontMetrics(f).boundingRect(text)
+            pm = QPixmap(rect.width() + 6, rect.height() + 4)
+            pm.fill(Qt.transparent)
+            pp = QPainter(pm)
+            pp.setRenderHint(QPainter.TextAntialiasing, not RENDER_FAST)
+            pp.setFont(f)
+            pp.setPen(C_WHITE)
+            pp.drawText(pm.rect(), Qt.AlignCenter, text)
+            pp.end()
+            self._label_pms[key] = pm
+        return pm
+
+    def paintEvent(self, _event):
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0
+        R = 0.40 * min(w, h)
+        ppd = R / 45.0                           # 45 deg pitch spans the radius
+        roll, pitch, _yaw = self.attitude_deg()
+
+        if self._static_pm is None:
+            self._build_static(w, h, cx, cy, R)
+        if self._ball_pm is None:
+            self._build_ball(R, ppd)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, not RENDER_FAST)
+        if not RENDER_FAST:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+
+        # --- static layer: one blit ---
+        p.drawPixmap(0, 0, self._static_pm)
+
+        # --- ball: one rotated/translated blit, clipped to the face ---
+        clip = QPainterPath()
+        clip.addEllipse(QPointF(cx, cy), R, R)
+        p.setClipPath(clip)
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(-roll)                    # right roll -> right side up
+        p.translate(0.0, pitch * ppd)      # pitch up -> horizon drops
+        B = self._ball_B
+        p.drawPixmap(QPointF(-B, -B), self._ball_pm)
+        p.restore()
+
+        # --- ladder numbers: cached blits riding the ball transform ---
+        fs = max(9, int(min(w, h) * 0.028))
+        for deg in PITCH_LADDER_DEG:
+            half = R * (0.38 if deg % 20 == 0 else 0.28)
+            pm = self._label_pm(str(abs(deg)), fs)
+            for sgn in (-1.0, 1.0):
+                lx = (half + R * 0.10) * sgn
+                sx, sy = ball_to_screen(cx, cy, roll, pitch, ppd, lx, deg * ppd)
+                p.drawPixmap(QPointF(sx - pm.width() / 2, sy - pm.height() / 2), pm)
+        p.setClipping(False)
+
+        # --- roll pointer riding the ball (few polygons, cheap) ---
         p.save()
         p.translate(cx, cy)
         p.rotate(roll)                           # Qt y-down: +angle -> right
         r_tip, r_base = R * 0.97, R * 0.82
         pw = R * 0.05
+        p.setPen(Qt.NoPen)
         p.setBrush(C_WHITE)
         p.drawPolygon(QPolygonF([QPointF(0.0, -r_tip),
                                  QPointF(-pw, -r_base),
@@ -536,7 +620,6 @@ class AttitudeIndicator(QWidget):
         p.restore()
 
         # --- fixed aircraft symbol ---
-        p.setPen(Qt.NoPen)
         p.setBrush(C_SYMBOL)
         w_out, w_in = R * 0.55, R * 0.09
         bh = R * 0.035
@@ -614,15 +697,19 @@ class AltitudeIndicator(QWidget):
             self._alt_disp = alt_m
             self._have_data = True
         self._last_rx.start()
-        self.update()
+        # no update() here: _animate repaints only while converging
 
     def set_vsi(self, v_ms):
         """Vertical speed in m/s (fused estimator output); shown in ft/min."""
-        self._vsi_ms = v_ms
+        if abs(v_ms - self._vsi_ms) > 0.005:   # ~1 ft/min display quantum
+            self._vsi_ms = v_ms
+            self.update()                  # vsi text changed: one repaint
         self._have_vsi = True
 
     def set_subtitle(self, text):
-        self._subtitle = text
+        if text != self._subtitle:
+            self._subtitle = text
+            self.update()
 
     def altitude(self):
         return self._alt_disp            # metres
@@ -1097,6 +1184,21 @@ class MainWindow(QMainWindow):
         self.follow = True
         self._status_div = 0          # throttle text-label updates (Pi lag fix)
 
+        # Display pump: handle_line only PARSES (fast); all widget work runs
+        # here at REPAINT_MS. This is what keeps a high-rate MCU stream from
+        # flooding the GUI event queue on the Pi (sim felt fine because it
+        # emits directly on the GUI thread at only 20 Hz).
+        self._latest_sample = None
+        self._pending_fix = None      # (lon, lat) not yet plotted
+        self._rx_lines = 0
+        self._line_rate = 0.0
+        self._rx_t0 = QElapsedTimer()
+        self._rx_t0.start()
+        self._pump = QTimer(self)
+        self._pump.setInterval(REPAINT_MS)
+        self._pump.timeout.connect(self._display_pump)
+        self._pump.start()
+
         # ---- top bar ---------------------------------------------------
         bar = QHBoxLayout()
         bar.setContentsMargins(6, 4, 6, 4)
@@ -1415,17 +1517,27 @@ class MainWindow(QMainWindow):
         self.status.setText("connected" if kind != "sim" else "simulating")
 
     # ---- data path ---------------------------------------------------------
+    # ---- data path -------------------------------------------------------
     def handle_line(self, line):
+        """Serial hot path: parse ONLY. Runs once per queued line from the
+        reader thread — must stay cheap so the event queue can never back up.
+        All widget updates happen in _display_pump at REPAINT_MS."""
+        self._rx_lines += 1
         sample = self.parser.feed(line)
+        if sample is not None:
+            self._latest_sample = sample
+            gps = sample["gps"]
+            if gps is not None and gps["fix"] > 0:
+                self._pending_fix = (gps["lon"], gps["lat"])
 
-        # attitude updates at line rate (every Q line, not just block close)
-        if self.parser.q:
-            self.attitude.set_target(self.parser.q)
+    def _display_pump(self):
+        p = self.parser
 
-        # altitude: FUSED tape; GPS tape from hMSL; BARO tape recomputed
-        # from streamed P with the user's QNH setting (Kollsman)
-        if self.parser.baro is not None:
-            b = self.parser.baro
+        # attitude + altitude at pump rate (max ~30 Hz regardless of line rate)
+        if p.q:
+            self.attitude.set_target(p.q)
+        if p.baro is not None:
+            b = p.baro
             self.alt_ind.set_altitude(b["fused"])
             self.alt_ind.set_vsi(b["v"])
             self._last_p_pa = b["p_pa"]
@@ -1435,27 +1547,34 @@ class MainWindow(QMainWindow):
                 self.qnh_pa = b["p0_pa"]
                 self._sync_qnh_knob()
             self._update_baro_alt()
-        if self.parser.gps is not None:
-            self.alt_gps.set_altitude(self.parser.gps["hmsl_m"])
+        if p.gps is not None:
+            self.alt_gps.set_altitude(p.gps["hmsl_m"])
 
-        if sample is None:
-            return
+        # live line-rate diagnostic
+        el = self._rx_t0.elapsed()
+        if el >= 1000:
+            self._line_rate = self._rx_lines * 1000.0 / el
+            self._rx_lines = 0
+            self._rx_t0.start()
 
-        # QLabel.setText() forces relayout+repaint; at 20 Hz block rate that
-        # alone keeps the Pi busy. Throttle text updates to ~5 Hz.
-        self._status_div = (self._status_div + 1) % 4
+        # map track: latest fix only, once per pump
+        if self._pending_fix is not None:
+            self.map.add_fix(*self._pending_fix, follow=self.follow)
+            self._pending_fix = None
+
+        # text labels at ~10 Hz (every 3rd pump) — QLabel.setText relayouts
+        self._status_div = (self._status_div + 1) % 3
         if self._status_div != 0:
             return
-
+        sample = self._latest_sample
+        if sample is None:
+            return
         gps = sample["gps"]
         roll, pitch, yaw = self.attitude.attitude_deg()
         alt_ft = self.alt_ind.altitude() * M2FT
         vsi_txt = (f"VS {self.alt_ind._vsi_ms * FTMIN_PER_MS:+5.0f} ft/min"
                    if self.alt_ind._have_vsi else "")
-
         if gps is not None:
-            if gps["fix"] > 0:
-                self.map.add_fix(gps["lon"], gps["lat"], follow=self.follow)
             self.fix_label.setText(
                 "Latest fix: %s | %.7f, %.7f | hMSL %.0f ft | fix=%d sats=%d"
                 % (sample["time_pc"], gps["lat"], gps["lon"],
@@ -1464,10 +1583,10 @@ class MainWindow(QMainWindow):
         else:
             self.fix_label.setText("Latest fix: -- (no GPS line yet)")
             gps_txt = "no gps"
-
         self.pfd_status.setText(
             f"Roll {roll:+6.1f}  Pitch {pitch:+6.1f}  Yaw {yaw:+6.1f}  |  "
-            f"ALT {alt_ft:6.0f} ft  {vsi_txt}  |  {gps_txt}")
+            f"ALT {alt_ft:6.0f} ft  {vsi_txt}  |  {gps_txt}  |  "
+            f"{self._line_rate:.0f} l/s")
 
     def on_source_error(self, message):
         self.status.setText(f"error: {message}")
