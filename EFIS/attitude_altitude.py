@@ -455,14 +455,28 @@ class GpioEncoders(QObject):
 
     def __init__(self):
         super().__init__()
+        import gpiozero
         from gpiozero import Button, Device, RotaryEncoder
-        print(f"[encoders] pin factory: {Device.pin_factory}", file=sys.stderr)
-        self.trim_enc = RotaryEncoder(*TRIM_PINS[:2], pull_up=True, max_steps=0)
+        print(f"[encoders] gpiozero {gpiozero.__version__}, "
+              f"pin factory: {Device.pin_factory}", file=sys.stderr)
+
+        def make_encoder(clk, dt):
+            try:
+                return RotaryEncoder(clk, dt, pull_up=True, max_steps=0)
+            except TypeError:
+                # gpiozero < 2.0 (Legacy/Bullseye image) has no pull_up on
+                # RotaryEncoder — the KY-040 board has 10k pull-ups to its
+                # own VCC anyway, so the default is fine there.
+                print("[encoders] old gpiozero: RotaryEncoder without "
+                      "pull_up", file=sys.stderr)
+                return RotaryEncoder(clk, dt, max_steps=0)
+
+        self.trim_enc = make_encoder(*TRIM_PINS[:2])
         self.trim_enc.when_rotated_clockwise = lambda: self._emit(self.attitude_step, 1, "TRIM+")
         self.trim_enc.when_rotated_counter_clockwise = lambda: self._emit(self.attitude_step, -1, "TRIM-")
         self.trim_button = Button(TRIM_PINS[2], pull_up=True, bounce_time=.05)
         self.trim_button.when_pressed = lambda: self._emit0(self.trim_cycle, "TRIM_SW")
-        self.qnh_enc = RotaryEncoder(*QNH_PINS[:2], pull_up=True, max_steps=0)
+        self.qnh_enc = make_encoder(*QNH_PINS[:2])
         self.qnh_enc.when_rotated_clockwise = lambda: self._emit(self.qnh_step, 1, "QNH+")
         self.qnh_enc.when_rotated_counter_clockwise = lambda: self._emit(self.qnh_step, -1, "QNH-")
         self.qnh_button = Button(QNH_PINS[2], pull_up=True, bounce_time=.05)
