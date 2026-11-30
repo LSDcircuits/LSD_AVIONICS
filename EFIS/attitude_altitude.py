@@ -14,6 +14,7 @@ import math
 import re
 import sys
 import time
+import traceback
 
 from PySide6.QtCore import (QElapsedTimer, QObject, QPointF, QRectF, Qt,
                             QThread, QTimer, Signal)
@@ -457,8 +458,19 @@ class GpioEncoders(QObject):
         super().__init__()
         import gpiozero
         from gpiozero import Button, Device, RotaryEncoder
-        print(f"[encoders] gpiozero {gpiozero.__version__}, "
-              f"pin factory: {Device.pin_factory}", file=sys.stderr)
+        # gpiozero has no __version__ attribute — ask the package metadata
+        # instead, and don't let either probe kill encoder setup.
+        try:
+            from importlib.metadata import version as _pkg_version
+            gz_ver = _pkg_version("gpiozero")
+        except Exception:
+            gz_ver = "unknown"
+        try:
+            factory = Device.pin_factory
+        except Exception as e:
+            factory = f"probe failed: {e}"
+        print(f"[encoders] gpiozero {gz_ver}, pin factory: {factory}",
+              file=sys.stderr)
 
         def make_encoder(clk, dt):
             try:
@@ -602,6 +614,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 print(f"[encoders] GPIO unavailable: {type(exc).__name__}: {exc}",
                       file=sys.stderr)
+                traceback.print_exc()   # full stack trace -> paste this
                 self.encoder_label.setText(f"encoders: OFF ({type(exc).__name__})")
                 self.encoder_label.setToolTip(str(exc))
 
