@@ -34,13 +34,16 @@ ARCHITECTURE / MIGRATION NOTES
 * When you settle on the final printf format, edit ONLY the regex block in
   the "packet regexes" section below. The parser and all widgets stay.
 
-* Encoders: three HW-040 rotary encoders on the Pi GPIO header (BCM pin map
-  below) are wired through GpioEncoders -> MainWindow.on_zoom_encoder(),
-  on_attitude_encoder(), on_qnh_encoder() and cycle_trim_mode(). On a dev
-  machine without gpiozero the app falls back to keyboard automatically:
+* Encoders: two HW-040 rotary encoders on the Pi GPIO header (BCM pin map
+  below) are wired through GpioEncoders -> MainWindow.on_attitude_encoder(),
+  on_qnh_encoder(), cycle_trim_mode() and on_qnh_std(). Map zoom is touch
+  (Zoom +/- buttons) — no third encoder. On a dev machine without gpiozero
+  the app falls back to keyboard automatically:
       PageUp / PageDown      map zoom
       Ctrl+Left / Ctrl+Right attitude trim encoder (selected axis)
       Ctrl+Up / Ctrl+Down    QNH encoder (+-0.2 hPa)
+  If the encoders do nothing on the Pi, run with --encoder-debug and watch
+  the console + the detent counter in the status strip.
 
 Requires: pip install PySide6 pyserial
 """
@@ -86,17 +89,16 @@ MAX_TRACK_POINTS = 20000
 RENDER_FAST = False              # --fast: no antialiasing
 REPAINT_MS = 33                  # instrument timer period (30 Hz)
 
-# ---- GPIO pin map (BCM numbering) — HW-040 rotary encoders ---------------
+# ---- GPIO pin map (BCM numbering) — two HW-040 rotary encoders ------------
 # Wiring (Pi 4 40-pin header):
 #   ENC1 TRIM : CLK=GPIO5 (pin 29)  DT=GPIO6 (pin 31)  SW=GPIO13 (pin 33)
 #   ENC2 QNH  : CLK=GPIO19 (pin 35) DT=GPIO16 (pin 36) SW=GPIO26 (pin 37)
-#   ENC3 ZOOM : CLK=GPIO17 (pin 11) DT=GPIO27 (pin 13) SW=GPIO22 (pin 15)
 #   All encoders: '+' -> 3V3 (pin 1 or 17)  NEVER 5V — Pi GPIO is not
 #   5V-tolerant.  GND -> any ground pin (9/14/20/25/30/34/39).
+#   gpiozero numbers pins by BCM (GPIO number), NOT by physical position.
 #   RESERVED: GPIO14/15 (pins 8/10) = UART TXD/RXD for the MCU link.
 ENC_TRIM_CLK, ENC_TRIM_DT, ENC_TRIM_SW = 5, 6, 13
 ENC_QNH_CLK, ENC_QNH_DT, ENC_QNH_SW = 19, 16, 26
-ENC_ZOOM_CLK, ENC_ZOOM_DT, ENC_ZOOM_SW = 17, 27, 22
 
 
 # ===========================================================================
@@ -1183,42 +1185,65 @@ class MapPicker(QWidget):
 # ===========================================================================
 
 class GpioEncoders(QObject):
-    """HW-040 rotary encoders via gpiozero (lgpio backend on Pi OS).
+    """Two HW-040 rotary encoders via gpiozero (lgpio backend on Pi OS).
+
+    ENC1 TRIM: rotate = trim the selected axis, push = cycle NONE/ROLL/PITCH.
+    ENC2 QNH : rotate = baro setting, push = reset to standard 1013.25 hPa.
 
     gpiozero callbacks fire on backend threads — Qt widgets may only be
     touched from the GUI thread, so every callback just emits a Qt signal,
-    which Qt queues safely onto the GUI thread."""
+    which Qt queues safely onto the GUI thread.
 
-    zoom_step = Signal(int)
+    raw_event(tag) fires on EVERY edge, before any app logic — the status
+    strip counts these, so a dead encoder (wiring/backend) is immediately
+    distinguishable from an encoder whose action is a no-op (trim in NONE
+    mode)."""
+
     att_step = Signal(int)
     trim_cycle = Signal()
     qnh_step = Signal(int)
+    qnh_std = Signal()
+    raw_event = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        from gpiozero import RotaryEncoder, Button
+        from gpiozero import RotaryEncoder, Button, Device
+        # If encoders "do nothing", this line is the first thing to check:
+        # a None/exotic pin factory means gpiozero found no working backend.
+        print(f"[encoders] gpiozero pin factory: {Device.pin_factory}",
+              file=sys.stderr)
 
         self.trim_enc = RotaryEncoder(ENC_TRIM_CLK, ENC_TRIM_DT,
                                       pull_up=True, max_steps=0)
-        self.trim_enc.when_rotated_clockwise = lambda: self.att_step.emit(+1)
-        self.trim_enc.when_rotated_counter_clockwise = lambda: self.att_step.emit(-1)
+        self.trim_enc.when_rotated_clockwise = \
+            lambda: self._fire(self.att_step, +1, "TRIM+")
+        self.trim_enc.when_rotated_counter_clockwise = \
+            lambda: self._fire(self.att_step, -1, "TRIM-")
         self.trim_btn = Button(ENC_TRIM_SW, pull_up=True, bounce_time=0.05)
-        self.trim_btn.when_pressed = self.trim_cycle.emit
+        self.trim_btn.when_pressed = \
+            lambda: self._fire0(self.trim_cycle, "TRIM_SW")
 
         self.qnh_enc = RotaryEncoder(ENC_QNH_CLK, ENC_QNH_DT,
                                      pull_up=True, max_steps=0)
-        self.qnh_enc.when_rotated_clockwise = lambda: self.qnh_step.emit(+1)
-        self.qnh_enc.when_rotated_counter_clockwise = lambda: self.qnh_step.emit(-1)
-        # QNH push (SW on pin 37) is wired but unassigned — free for
-        # "set QNH to standard 1013.25" or similar later.
+        self.qnh_enc.when_rotated_clockwise = \
+            lambda: self._fire(self.qnh_step, +1, "QNH+")
+        self.qnh_enc.when_rotated_counter_clockwise = \
+            lambda: self._fire(self.qnh_step, -1, "QNH-")
+        self.qnh_btn = Button(ENC_QNH_SW, pull_up=True, bounce_time=0.05)
+        self.qnh_btn.when_pressed = \
+            lambda: self._fire0(self.qnh_std, "QNH_SW")
 
-        self.zoom_enc = RotaryEncoder(ENC_ZOOM_CLK, ENC_ZOOM_DT,
-                                      pull_up=True, max_steps=0)
-        self.zoom_enc.when_rotated_clockwise = lambda: self.zoom_step.emit(+1)
-        self.zoom_enc.when_rotated_counter_clockwise = lambda: self.zoom_step.emit(-1)
+    def _fire(self, sig, val, tag):
+        self.raw_event.emit(tag)
+        sig.emit(val)
+
+    def _fire0(self, sig, tag):
+        self.raw_event.emit(tag)
+        sig.emit()
 
     def close(self):
-        for dev in (self.trim_enc, self.trim_btn, self.qnh_enc, self.zoom_enc):
+        for dev in (self.trim_enc, self.trim_btn,
+                    self.qnh_enc, self.qnh_btn):
             try:
                 dev.close()
             except Exception:
@@ -1317,8 +1342,10 @@ class MainWindow(QMainWindow):
 
         # ---- encoder status strip (physical HW-040 encoders drive these) --
         # TRIM encoder: rotate = trim selected axis, push = cycle mode.
-        # QNH encoder: rotate = baro setting (Kollsman). ZOOM encoder: map.
-        # The MODE button stays as a touch fallback + mode indicator.
+        # QNH encoder: rotate = baro setting (Kollsman), push = std 1013.25.
+        # Map zoom = touch buttons (no third encoder). MODE button stays as
+        # a touch fallback + mode indicator; the right-hand label counts raw
+        # encoder detents so dead wiring is obvious at a glance.
         ctrl = QHBoxLayout()
         self.trim_mode = "NONE"
         self.trim_modes = ["NONE", "ROLL", "PITCH"]
@@ -1413,23 +1440,31 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Down"), self,
                   activated=lambda: self.on_qnh_encoder(-1))
 
-        # ---- physical encoders (HW-040 on GPIO) -------------------------
+        # ---- physical encoders (2x HW-040 on GPIO) ---------------------
         self.encoders = None
+        self._enc_debug = args.encoder_debug
+        self._enc_counts = {"TRIM": 0, "QNH": 0}
         if args.no_encoders:
             self.enc_label.setText("encoders: keyboard")
         else:
             try:
                 self.encoders = GpioEncoders(self)
-                self.encoders.zoom_step.connect(self.on_zoom_encoder)
                 self.encoders.att_step.connect(self.on_attitude_encoder)
                 self.encoders.trim_cycle.connect(self.cycle_trim_mode)
                 self.encoders.qnh_step.connect(self.on_qnh_encoder)
-                self.enc_label.setText("encoders: GPIO")
+                self.encoders.qnh_std.connect(self.on_qnh_std)
+                self.encoders.raw_event.connect(self._on_enc_raw)
+                self._update_enc_label()
             except Exception as e:
-                # no gpiozero / not a Pi (desktop dev) -> keyboard fallback
-                print(f"[encoders] GPIO unavailable ({e}); keyboard active",
+                # no gpiozero / no pin backend / not a Pi -> keyboard.
+                # Make the failure LOUD: silent fallback hid this before.
+                print(f"[encoders] GPIO unavailable: {type(e).__name__}: {e}",
                       file=sys.stderr)
-                self.enc_label.setText("encoders: keys")
+                print("[encoders] check: venv active? 'pip install gpiozero "
+                      "lgpio' done in THAT venv? run with --encoder-debug",
+                      file=sys.stderr)
+                self.enc_label.setText(f"encoders: OFF ({type(e).__name__})")
+                self.enc_label.setToolTip(str(e))
 
         if args.map:
             self.load_map(args.map)
@@ -1465,12 +1500,33 @@ class MainWindow(QMainWindow):
 
     def on_attitude_encoder(self, steps):
         """Trim-encoder detents -> trim on the SELECTED axis.
-        Does nothing while the mode is NONE (encoder push cycles modes)."""
+        Does nothing while the mode is NONE (encoder push cycles modes) —
+        flash the MODE button so a live encoder in NONE mode is obvious."""
         if self.trim_mode == "NONE":
+            self.mode_btn.setText("PUSH ENC TO ARM")
+            QTimer.singleShot(800, lambda: self.mode_btn.setText(
+                f"MODE: {self.trim_mode}"))
             return
         axis = self.trim_mode.lower()
         self.attitude.add_trim(steps * 0.5, axis)
         self._sync_trim_ui()
+
+    def _on_enc_raw(self, tag):
+        """Every physical encoder edge lands here first: live detent counter
+        in the status strip + optional console trace (--encoder-debug).
+        If you turn an encoder and THIS doesn't move, the problem is
+        wiring/backend, not app logic."""
+        key = tag.rstrip("+-").split("_")[0]   # TRIM+ / TRIM_SW -> TRIM
+        self._enc_counts[key] = self._enc_counts.get(key, 0) + 1
+        self._update_enc_label()
+        if self._enc_debug:
+            print(f"[encoders] {tag}  counts={self._enc_counts}",
+                  file=sys.stderr)
+
+    def _update_enc_label(self):
+        self.enc_label.setText(
+            "enc T:%d Q:%d" % (self._enc_counts.get("TRIM", 0),
+                               self._enc_counts.get("QNH", 0)))
 
     # ---- trim control helpers ------------------------------------------
     def cycle_trim_mode(self):
@@ -1489,6 +1545,12 @@ class MainWindow(QMainWindow):
     def on_qnh_encoder(self, steps):
         """QNH-encoder detents -> +-0.2 hPa per detent."""
         self.qnh_pa = max(95000.0, min(105000.0, self.qnh_pa + steps * 20.0))
+        self._qnh_touched = True
+        self._update_baro_alt()
+
+    def on_qnh_std(self):
+        """QNH encoder push -> standard atmosphere 1013.25 hPa."""
+        self.qnh_pa = 101325.0
         self._qnh_touched = True
         self._update_baro_alt()
 
@@ -1693,6 +1755,8 @@ def main(argv=None):
                     help="disable antialiasing (use on the Pi if laggy)")
     ap.add_argument("--no-encoders", action="store_true",
                     help="don't touch GPIO even if gpiozero is installed")
+    ap.add_argument("--encoder-debug", action="store_true",
+                    help="print every physical encoder event to the console")
     ap.add_argument("--demo-seconds", type=float, default=0,
                     help="auto-quit after N seconds (smoke testing)")
     args = ap.parse_args(argv)
