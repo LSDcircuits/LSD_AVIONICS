@@ -447,6 +447,55 @@ class AltitudeIndicator(QWidget):
         p.end()
 
 
+def make_rotary_encoder(clk, dt):
+    """Create a RotaryEncoder on both current and legacy gpiozero versions."""
+    from gpiozero import RotaryEncoder
+    try:
+        return RotaryEncoder(clk, dt, pull_up=True, max_steps=0)
+    except TypeError:
+        print("[encoders] old gpiozero: RotaryEncoder without pull_up",
+              file=sys.stderr)
+        return RotaryEncoder(clk, dt, max_steps=0)
+
+
+def run_encoder_test():
+    """Standalone hardware test: print every event from both encoders."""
+    from gpiozero import Button, DigitalInputDevice
+    print("Encoder test: Ctrl+C to exit")
+    print("TRIM: CLK=GPIO5 pin29  DT=GPIO6 pin31  SW=GPIO13 pin33")
+    print("QNH : CLK=GPIO19 pin35 DT=GPIO16 pin36 SW=GPIO26 pin37")
+    print("Idle input levels (1 is expected with pull-ups):")
+    for name, pin in (("QNH CLK", QNH_PINS[0]), ("QNH DT", QNH_PINS[1]),
+                      ("QNH SW", QNH_PINS[2])):
+        probe = DigitalInputDevice(pin, pull_up=True)
+        print(f"  {name} GPIO{pin}: {probe.value}")
+        probe.close()
+    devices = []
+    try:
+        trim = make_rotary_encoder(*TRIM_PINS[:2])
+        qnh = make_rotary_encoder(*QNH_PINS[:2])
+        trim_sw = Button(TRIM_PINS[2], pull_up=True, bounce_time=.05)
+        qnh_sw = Button(QNH_PINS[2], pull_up=True, bounce_time=.05)
+        devices = [trim, qnh, trim_sw, qnh_sw]
+        trim.when_rotated_clockwise = lambda: print("TRIM +")
+        trim.when_rotated_counter_clockwise = lambda: print("TRIM -")
+        trim_sw.when_pressed = lambda: print("TRIM push")
+        qnh.when_rotated_clockwise = lambda: print("QNH +")
+        qnh.when_rotated_counter_clockwise = lambda: print("QNH -")
+        qnh_sw.when_pressed = lambda: print("QNH push")
+        while True:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for device in devices:
+            try:
+                device.close()
+            except Exception:
+                pass
+    return 0
+
+
 class GpioEncoders(QObject):
     attitude_step = Signal(int)
     trim_cycle = Signal()
@@ -456,10 +505,7 @@ class GpioEncoders(QObject):
 
     def __init__(self):
         super().__init__()
-        import gpiozero
-        from gpiozero import Button, Device, RotaryEncoder
-        # gpiozero has no __version__ attribute — ask the package metadata
-        # instead, and don't let either probe kill encoder setup.
+        from gpiozero import Button, Device
         try:
             from importlib.metadata import version as _pkg_version
             gz_ver = _pkg_version("gpiozero")
@@ -471,24 +517,17 @@ class GpioEncoders(QObject):
             factory = f"probe failed: {e}"
         print(f"[encoders] gpiozero {gz_ver}, pin factory: {factory}",
               file=sys.stderr)
+        print("[encoders] TRIM CLK=GPIO5 pin29 DT=GPIO6 pin31 SW=GPIO13 pin33",
+              file=sys.stderr)
+        print("[encoders] QNH  CLK=GPIO19 pin35 DT=GPIO16 pin36 SW=GPIO26 pin37",
+              file=sys.stderr)
 
-        def make_encoder(clk, dt):
-            try:
-                return RotaryEncoder(clk, dt, pull_up=True, max_steps=0)
-            except TypeError:
-                # gpiozero < 2.0 (Legacy/Bullseye image) has no pull_up on
-                # RotaryEncoder — the KY-040 board has 10k pull-ups to its
-                # own VCC anyway, so the default is fine there.
-                print("[encoders] old gpiozero: RotaryEncoder without "
-                      "pull_up", file=sys.stderr)
-                return RotaryEncoder(clk, dt, max_steps=0)
-
-        self.trim_enc = make_encoder(*TRIM_PINS[:2])
+        self.trim_enc = make_rotary_encoder(*TRIM_PINS[:2])
         self.trim_enc.when_rotated_clockwise = lambda: self._emit(self.attitude_step, 1, "TRIM+")
         self.trim_enc.when_rotated_counter_clockwise = lambda: self._emit(self.attitude_step, -1, "TRIM-")
         self.trim_button = Button(TRIM_PINS[2], pull_up=True, bounce_time=.05)
         self.trim_button.when_pressed = lambda: self._emit0(self.trim_cycle, "TRIM_SW")
-        self.qnh_enc = make_encoder(*QNH_PINS[:2])
+        self.qnh_enc = make_rotary_encoder(*QNH_PINS[:2])
         self.qnh_enc.when_rotated_clockwise = lambda: self._emit(self.qnh_step, 1, "QNH+")
         self.qnh_enc.when_rotated_counter_clockwise = lambda: self._emit(self.qnh_step, -1, "QNH-")
         self.qnh_button = Button(QNH_PINS[2], pull_up=True, bounce_time=.05)
@@ -570,6 +609,18 @@ class MainWindow(QMainWindow):
         self.trim_label.setStyleSheet("font-family:Monospace;font-size:11px;")
         self.qnh_label = QLabel("QNH 1013.25 hPa")
         self.qnh_label.setStyleSheet("font-family:Monospace;color:#ffaa3c;")
+        self.qnh_down_button = QPushButton("-")
+        self.qnh_down_button.setToolTip("Decrease QNH by 0.20 hPa")
+        self.qnh_down_button.clicked.connect(lambda: self.on_qnh_encoder(-1))
+        self.qnh_std_button = QPushButton("STD")
+        self.qnh_std_button.setToolTip("Set QNH to 1013.25 hPa")
+        self.qnh_std_button.clicked.connect(self.on_qnh_standard)
+        self.qnh_up_button = QPushButton("+")
+        self.qnh_up_button.setToolTip("Increase QNH by 0.20 hPa")
+        self.qnh_up_button.clicked.connect(lambda: self.on_qnh_encoder(1))
+        for button in (self.qnh_down_button, self.qnh_std_button,
+                       self.qnh_up_button):
+            button.setMinimumSize(42, 30)
         self.encoder_label = QLabel("")
         controls = QHBoxLayout()
         controls.setContentsMargins(6, 0, 6, 0)
@@ -577,7 +628,10 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.trim_label)
         controls.addStretch(1)
         controls.addWidget(QLabel("BARO set:"))
+        controls.addWidget(self.qnh_down_button)
         controls.addWidget(self.qnh_label)
+        controls.addWidget(self.qnh_up_button)
+        controls.addWidget(self.qnh_std_button)
         controls.addWidget(self.encoder_label)
 
         self.status_label = QLabel("waiting for data")
@@ -768,8 +822,13 @@ def main(argv=None):
     parser.add_argument("--fast", action="store_true", help="disable antialiasing")
     parser.add_argument("--no-encoders", action="store_true")
     parser.add_argument("--encoder-debug", action="store_true")
+    parser.add_argument("--encoder-test", action="store_true",
+                        help="print raw TRIM/QNH GPIO events, then exit on Ctrl+C")
     parser.add_argument("--demo-seconds", type=float, default=0)
     args = parser.parse_args(argv)
+
+    if args.encoder_test:
+        return run_encoder_test()
 
     global RENDER_FAST
     RENDER_FAST = args.fast
