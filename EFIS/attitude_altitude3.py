@@ -36,6 +36,8 @@ REPAINT_MS = 33
 STALE_MS = 1000
 TRIM_PINS = (5, 6, 13)       # BCM: CLK, DT, SW
 QNH_PINS = (19, 16, 26)      # BCM: CLK, DT, SW
+TRIM_LIMIT_DEG = 180.0
+MOUNT_PITCH_TRIM_DEG = -90.0  # IMU is mounted 90° nose-up relative to panel
 
 
 def quat_to_rpy_deg(q):
@@ -207,7 +209,8 @@ class AttitudeIndicator(QWidget):
         self.setMinimumSize(240, 240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.q_display = self.q_target = (1.0, 0.0, 0.0, 0.0)
-        self.trim_roll = self.trim_pitch = 0.0
+        self.trim_roll = 0.0
+        self.trim_pitch = MOUNT_PITCH_TRIM_DEG
         self.have_data = False
         self.last_rx = QElapsedTimer()
         self.was_stale = None
@@ -225,9 +228,11 @@ class AttitudeIndicator(QWidget):
 
     def add_trim(self, degrees, axis):
         if axis == "roll":
-            self.trim_roll = max(-30, min(30, self.trim_roll + degrees))
+            self.trim_roll = max(-TRIM_LIMIT_DEG,
+                                 min(TRIM_LIMIT_DEG, self.trim_roll + degrees))
         else:
-            self.trim_pitch = max(-30, min(30, self.trim_pitch + degrees))
+            self.trim_pitch = max(-TRIM_LIMIT_DEG,
+                                  min(TRIM_LIMIT_DEG, self.trim_pitch + degrees))
         self.update()
 
     def trim(self, axis):
@@ -447,19 +452,107 @@ class AltitudeIndicator(QWidget):
         p.end()
 
 
+class GpsInfoPanel(QWidget):
+    """Compact avionics-style GPS/status column."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("GpsInfoPanel")
+        self.setMinimumWidth(132)
+        self.setMaximumWidth(160)
+        self.title = QLabel("GPS")
+        self.title.setObjectName("PanelTitle")
+        self.lat = QLabel("LAT  --")
+        self.lon = QLabel("LON  --")
+        self.fix = QLabel("FIX  --")
+        self.sats = QLabel("SATS --")
+        self.rate = QLabel("RX   --")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 12, 10, 12)
+        layout.setSpacing(10)
+        layout.addWidget(self.title)
+        for label in (self.lat, self.lon, self.fix, self.sats, self.rate):
+            label.setObjectName("PanelValue")
+            layout.addWidget(label)
+        layout.addStretch(1)
+
+    def set_gps(self, gps, line_rate):
+        if gps:
+            self.lat.setText(f"LAT  {gps['lat']:+.5f}")
+            self.lon.setText(f"LON  {gps['lon']:+.5f}")
+            self.fix.setText(f"FIX  {gps['fix']}")
+            self.sats.setText(f"SATS {gps['sats']}")
+            self.fix.setProperty("warning", "true" if gps["fix"] <= 0 else "false")
+        else:
+            self.lat.setText("LAT  --")
+            self.lon.setText("LON  --")
+            self.fix.setText("FIX  --")
+            self.sats.setText("SATS --")
+            self.fix.setProperty("warning", "true")
+        self.rate.setText(f"RX   {line_rate:.0f} l/s")
+        self.fix.style().unpolish(self.fix)
+        self.fix.style().polish(self.fix)
+
+
+def make_rotary_encoder(clk, dt):
+    """Create a RotaryEncoder on both current and legacy gpiozero versions."""
+    from gpiozero import RotaryEncoder
+    try:
+        return RotaryEncoder(clk, dt, pull_up=True, max_steps=0)
+    except TypeError:
+        print("[encoders] old gpiozero: RotaryEncoder without pull_up",
+              file=sys.stderr)
+        return RotaryEncoder(clk, dt, max_steps=0)
+
+
+def run_encoder_test():
+    """Standalone hardware test: print every event from both encoders."""
+    from gpiozero import Button, DigitalInputDevice
+    print("Encoder test: Ctrl+C to exit")
+    print("TRIM: CLK=GPIO5 pin29  DT=GPIO6 pin31  SW=GPIO13 pin33")
+    print("QNH : CLK=GPIO19 pin35 DT=GPIO16 pin36 SW=GPIO26 pin37")
+    print("Idle input levels (1 is expected with pull-ups):")
+    for name, pin in (("QNH CLK", QNH_PINS[0]), ("QNH DT", QNH_PINS[1]),
+                      ("QNH SW", QNH_PINS[2])):
+        probe = DigitalInputDevice(pin, pull_up=True)
+        print(f"  {name} GPIO{pin}: {probe.value}")
+        probe.close()
+    devices = []
+    try:
+        trim = make_rotary_encoder(*TRIM_PINS[:2])
+        qnh = make_rotary_encoder(*QNH_PINS[:2])
+        trim_sw = Button(TRIM_PINS[2], pull_up=True, bounce_time=.05)
+        qnh_sw = Button(QNH_PINS[2], pull_up=True, bounce_time=.05)
+        devices = [trim, qnh, trim_sw, qnh_sw]
+        trim.when_rotated_clockwise = lambda: print("TRIM +")
+        trim.when_rotated_counter_clockwise = lambda: print("TRIM -")
+        trim_sw.when_pressed = lambda: print("TRIM push")
+        qnh.when_rotated_clockwise = lambda: print("QNH +")
+        qnh.when_rotated_counter_clockwise = lambda: print("QNH -")
+        qnh_sw.when_pressed = lambda: print("QNH push")
+        while True:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for device in devices:
+            try:
+                device.close()
+            except Exception:
+                pass
+    return 0
+
+
 class GpioEncoders(QObject):
     attitude_step = Signal(int)
     trim_cycle = Signal()
     qnh_step = Signal(int)
-    qnh_standard = Signal()
+    qnh_select = Signal()
     raw_event = Signal(str)
 
     def __init__(self):
         super().__init__()
-        import gpiozero
-        from gpiozero import Button, Device, RotaryEncoder
-        # gpiozero has no __version__ attribute — ask the package metadata
-        # instead, and don't let either probe kill encoder setup.
+        from gpiozero import Button, Device
         try:
             from importlib.metadata import version as _pkg_version
             gz_ver = _pkg_version("gpiozero")
@@ -471,28 +564,21 @@ class GpioEncoders(QObject):
             factory = f"probe failed: {e}"
         print(f"[encoders] gpiozero {gz_ver}, pin factory: {factory}",
               file=sys.stderr)
+        print("[encoders] TRIM CLK=GPIO5 pin29 DT=GPIO6 pin31 SW=GPIO13 pin33",
+              file=sys.stderr)
+        print("[encoders] QNH  CLK=GPIO19 pin35 DT=GPIO16 pin36 SW=GPIO26 pin37",
+              file=sys.stderr)
 
-        def make_encoder(clk, dt):
-            try:
-                return RotaryEncoder(clk, dt, pull_up=True, max_steps=0)
-            except TypeError:
-                # gpiozero < 2.0 (Legacy/Bullseye image) has no pull_up on
-                # RotaryEncoder — the KY-040 board has 10k pull-ups to its
-                # own VCC anyway, so the default is fine there.
-                print("[encoders] old gpiozero: RotaryEncoder without "
-                      "pull_up", file=sys.stderr)
-                return RotaryEncoder(clk, dt, max_steps=0)
-
-        self.trim_enc = make_encoder(*TRIM_PINS[:2])
+        self.trim_enc = make_rotary_encoder(*TRIM_PINS[:2])
         self.trim_enc.when_rotated_clockwise = lambda: self._emit(self.attitude_step, 1, "TRIM+")
         self.trim_enc.when_rotated_counter_clockwise = lambda: self._emit(self.attitude_step, -1, "TRIM-")
         self.trim_button = Button(TRIM_PINS[2], pull_up=True, bounce_time=.05)
         self.trim_button.when_pressed = lambda: self._emit0(self.trim_cycle, "TRIM_SW")
-        self.qnh_enc = make_encoder(*QNH_PINS[:2])
+        self.qnh_enc = make_rotary_encoder(*QNH_PINS[:2])
         self.qnh_enc.when_rotated_clockwise = lambda: self._emit(self.qnh_step, 1, "QNH+")
         self.qnh_enc.when_rotated_counter_clockwise = lambda: self._emit(self.qnh_step, -1, "QNH-")
         self.qnh_button = Button(QNH_PINS[2], pull_up=True, bounce_time=.05)
-        self.qnh_button.when_pressed = lambda: self._emit0(self.qnh_standard, "QNH_SW")
+        self.qnh_button.when_pressed = lambda: self._emit0(self.qnh_select, "QNH_SW")
 
     def _emit(self, signal, value, tag):
         self.raw_event.emit(tag)
@@ -522,6 +608,7 @@ class MainWindow(QMainWindow):
         self.trim_mode = "NONE"
         self.qnh_pa = 101325.0
         self.qnh_touched = False
+        self.qnh_armed = False
         self.new_attitude = self.new_gps = self.new_baro = False
         self.rx_lines = 0
         self.line_rate = 0.0
@@ -555,41 +642,66 @@ class MainWindow(QMainWindow):
         top.addWidget(self.connect_button)
         top.addWidget(self.source_status)
 
+        self.gps_panel = GpsInfoPanel()
         self.attitude = AttitudeIndicator()
         self.alt_gps = AltitudeIndicator("ALT ft GPS")
         self.alt_baro = AltitudeIndicator("ALT ft BARO")
         instruments = QHBoxLayout()
         instruments.setContentsMargins(6, 0, 6, 0)
+        instruments.setSpacing(4)
+        instruments.addWidget(self.gps_panel, 0)
         instruments.addWidget(self.attitude, 3)
         instruments.addWidget(self.alt_gps, 1)
         instruments.addWidget(self.alt_baro, 1)
 
         self.mode_button = QPushButton("MODE: NONE")
         self.mode_button.clicked.connect(self.cycle_trim_mode)
-        self.trim_label = QLabel("Trim R +0.0  P +0.0")
-        self.trim_label.setStyleSheet("font-family:Monospace;font-size:11px;")
+        self.trim_label = QLabel(
+            f"Trim R {self.attitude.trim('roll'):+.1f}  "
+            f"P {self.attitude.trim('pitch'):+.1f}"
+        )
+        self.trim_label.setObjectName("TrimReadout")
         self.qnh_label = QLabel("QNH 1013.25 hPa")
-        self.qnh_label.setStyleSheet("font-family:Monospace;color:#ffaa3c;")
+        self.qnh_label.setObjectName("QnhReadout")
+        self.qnh_select_button = QPushButton("QNH LOCK")
+        self.qnh_select_button.setToolTip("Arm/disarm the QNH encoder")
+        self.qnh_select_button.clicked.connect(self.toggle_qnh_armed)
+        self.qnh_down_button = QPushButton("-")
+        self.qnh_down_button.setToolTip("Decrease QNH by 0.20 hPa when armed")
+        self.qnh_down_button.clicked.connect(lambda: self.on_qnh_encoder(-1))
+        self.qnh_std_button = QPushButton("STD")
+        self.qnh_std_button.setToolTip("Set QNH to 1013.25 hPa")
+        self.qnh_std_button.clicked.connect(self.on_qnh_standard)
+        self.qnh_up_button = QPushButton("+")
+        self.qnh_up_button.setToolTip("Increase QNH by 0.20 hPa when armed")
+        self.qnh_up_button.clicked.connect(lambda: self.on_qnh_encoder(1))
+        for button in (self.qnh_select_button, self.qnh_down_button,
+                       self.qnh_std_button, self.qnh_up_button):
+            button.setMinimumSize(46, 30)
         self.encoder_label = QLabel("")
+        self.encoder_label.setObjectName("EncoderReadout")
         controls = QHBoxLayout()
         controls.setContentsMargins(6, 0, 6, 0)
         controls.addWidget(self.mode_button)
         controls.addWidget(self.trim_label)
         controls.addStretch(1)
-        controls.addWidget(QLabel("BARO set:"))
+        controls.addWidget(QLabel("BARO"))
+        controls.addWidget(self.qnh_select_button)
+        controls.addWidget(self.qnh_down_button)
         controls.addWidget(self.qnh_label)
+        controls.addWidget(self.qnh_up_button)
+        controls.addWidget(self.qnh_std_button)
         controls.addWidget(self.encoder_label)
 
-        self.status_label = QLabel("waiting for data")
-        self.status_label.setStyleSheet("font-family:Monospace;padding:2px 8px;")
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(top)
         layout.addLayout(instruments, 1)
         layout.addLayout(controls)
-        layout.addWidget(self.status_label)
         self.setCentralWidget(central)
+        self.update_qnh_arm_ui()
+        self.gps_panel.set_gps(None, 0.0)
 
         QShortcut(QKeySequence("Ctrl+Right"), self,
                   activated=lambda: self.on_attitude_encoder(1))
@@ -608,7 +720,7 @@ class MainWindow(QMainWindow):
                 self.encoders.attitude_step.connect(self.on_attitude_encoder)
                 self.encoders.trim_cycle.connect(self.cycle_trim_mode)
                 self.encoders.qnh_step.connect(self.on_qnh_encoder)
-                self.encoders.qnh_standard.connect(self.on_qnh_standard)
+                self.encoders.qnh_select.connect(self.toggle_qnh_armed)
                 self.encoders.raw_event.connect(self.on_encoder_raw)
                 self.update_encoder_label()
             except Exception as exc:
@@ -691,16 +803,7 @@ class MainWindow(QMainWindow):
             self.update_status()
 
     def update_status(self):
-        roll, pitch, yaw = self.attitude.attitude_deg()
-        gps = self.parser.gps
-        gps_text = (f"GPS {gps['lat']:+.7f}, {gps['lon']:+.7f}  "
-                    f"fix={gps['fix']} sats={gps['sats']}") if gps else "GPS --"
-        self.status_label.setText(
-            f"Roll {roll:+6.1f}  Pitch {pitch:+6.1f}  Yaw {yaw:+6.1f}  |  "
-            f"GPS ALT {self.alt_gps.display_m*M2FT:6.0f} ft  "
-            f"BARO ALT {self.alt_baro.display_m*M2FT:6.0f} ft  |  "
-            f"{gps_text}  |  {self.line_rate:.0f} l/s"
-        )
+        self.gps_panel.set_gps(self.parser.gps, self.line_rate)
 
     def cycle_trim_mode(self):
         modes = ("NONE", "ROLL", "PITCH")
@@ -718,7 +821,26 @@ class MainWindow(QMainWindow):
             f"P {self.attitude.trim('pitch'):+.1f}"
         )
 
+    def toggle_qnh_armed(self):
+        self.qnh_armed = not self.qnh_armed
+        self.update_qnh_arm_ui()
+
+    def update_qnh_arm_ui(self):
+        self.qnh_select_button.setText(
+            "QNH SEL" if self.qnh_armed else "QNH LOCK"
+        )
+        armed_text = "true" if self.qnh_armed else "false"
+        self.qnh_select_button.setProperty("armed", armed_text)
+        self.qnh_label.setProperty("armed", armed_text)
+        for widget in (self.qnh_select_button, self.qnh_label):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
     def on_qnh_encoder(self, steps):
+        if not self.qnh_armed:
+            self.qnh_select_button.setText("LOCKED")
+            QTimer.singleShot(700, self.update_qnh_arm_ui)
+            return
         self.qnh_pa = max(95000, min(105000, self.qnh_pa + steps*20))
         self.qnh_touched = True
         self.update_baro_altitude()
@@ -757,6 +879,89 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+def apply_dark_theme(app):
+    app.setStyleSheet("""
+        QWidget {
+            background: #080d12;
+            color: #d5e2ea;
+            font-family: Monospace;
+            font-size: 12px;
+        }
+        QMainWindow, QWidget#GpsInfoPanel {
+            background: #080d12;
+        }
+        QWidget#GpsInfoPanel {
+            border: 1px solid #273745;
+            border-radius: 4px;
+        }
+        QLabel {
+            background: transparent;
+            color: #b8c7d1;
+        }
+        QLabel#PanelTitle {
+            color: #42c8f5;
+            font-size: 16px;
+            font-weight: bold;
+            border-bottom: 1px solid #2b4353;
+            padding-bottom: 5px;
+        }
+        QLabel#PanelValue {
+            color: #d5e2ea;
+            font-size: 12px;
+            padding: 3px 0;
+        }
+        QLabel#PanelValue[warning="true"] {
+            color: #ff5964;
+            font-weight: bold;
+        }
+        QLabel#TrimReadout, QLabel#EncoderReadout {
+            color: #91a3ad;
+        }
+        QLabel#QnhReadout {
+            color: #ffbd59;
+            font-weight: bold;
+            padding: 0 4px;
+        }
+        QLabel#QnhReadout[armed="true"] {
+            color: #50e3a4;
+        }
+        QPushButton {
+            background: #111a22;
+            border: 1px solid #354653;
+            border-radius: 3px;
+            color: #d5e2ea;
+            padding: 4px 8px;
+        }
+        QPushButton:pressed {
+            background: #20384a;
+            border-color: #42c8f5;
+        }
+        QPushButton[armed="true"] {
+            background: #123528;
+            border-color: #50e3a4;
+            color: #50e3a4;
+            font-weight: bold;
+        }
+        QComboBox {
+            background: #111a22;
+            border: 1px solid #354653;
+            border-radius: 3px;
+            color: #d5e2ea;
+            padding: 3px 6px;
+        }
+        QComboBox QAbstractItemView {
+            background: #111a22;
+            color: #d5e2ea;
+            selection-background-color: #24506a;
+        }
+        QToolTip {
+            background: #111a22;
+            border: 1px solid #42c8f5;
+            color: #d5e2ea;
+        }
+    """)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Attitude + GPS/BARO altitude display")
     parser.add_argument("--sim", action="store_true", help="start the simulator")
@@ -768,12 +973,18 @@ def main(argv=None):
     parser.add_argument("--fast", action="store_true", help="disable antialiasing")
     parser.add_argument("--no-encoders", action="store_true")
     parser.add_argument("--encoder-debug", action="store_true")
+    parser.add_argument("--encoder-test", action="store_true",
+                        help="print raw TRIM/QNH GPIO events, then exit on Ctrl+C")
     parser.add_argument("--demo-seconds", type=float, default=0)
     args = parser.parse_args(argv)
+
+    if args.encoder_test:
+        return run_encoder_test()
 
     global RENDER_FAST
     RENDER_FAST = args.fast
     app = QApplication(sys.argv)
+    apply_dark_theme(app)
     window = MainWindow(args)
     if args.port:
         index = window.source_combo.findData(args.port)
